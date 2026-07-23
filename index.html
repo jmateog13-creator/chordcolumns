@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Acordes en Columnas</title>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    max-width: 900px; margin: 0 auto; padding: 24px 16px 80px;
+    background: #f5f5f7; color: #1d1d1f;
+  }
+  @media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } }
+  h1 { font-size: 1.4rem; margin-bottom: 4px; }
+  p.sub { color: #666; margin-top: 0; }
+  #drop {
+    border: 2px dashed #9aa; border-radius: 14px; padding: 40px 20px;
+    text-align: center; cursor: pointer; background: #fff; transition: 0.15s;
+  }
+  @media (prefers-color-scheme: dark) { #drop { background: #1c1c1e; } }
+  #drop.drag { border-color: #0a84ff; background: #eaf3ff; }
+  #drop input { display: none; }
+  #filename { font-weight: 600; margin-top: 8px; }
+  .row { display: flex; align-items: center; gap: 12px; margin: 20px 0; flex-wrap: wrap; }
+  label { font-weight: 600; }
+  input[type=number] {
+    width: 70px; padding: 8px; border-radius: 8px; border: 1px solid #ccc; font-size: 1rem;
+  }
+  button {
+    background: #0a84ff; color: #fff; border: none; padding: 10px 20px;
+    border-radius: 10px; font-size: 1rem; cursor: pointer;
+  }
+  button:disabled { background: #99c6f5; cursor: default; }
+  #status { margin: 14px 0; min-height: 1.2em; }
+  .err { color: #d70015; }
+  #preview {
+    background: #fff; border-radius: 10px; padding: 16px; margin-top: 10px;
+    font-family: "Courier New", monospace; font-size: 12px; line-height: 1.35;
+    white-space: normal;
+  }
+  @media (prefers-color-scheme: dark) { #preview { background: #1c1c1e; } }
+  #preview .block { break-inside: avoid; white-space: pre-wrap; margin: 0 0 2px; }
+  .previewnote { color: #888; font-size: 0.8rem; margin: 6px 0 0; }
+  #download { display: none; margin-top: 16px; }
+</style>
+</head>
+<body>
+  <h1>Acordes en Columnas</h1>
+  <p class="sub">Arrastra un .docx de letra+acordes, elige columnas, descarga el resultado. Los acordes quedan siempre pegados a su linea de letra. Todo corre en tu navegador, nada se sube a ningun servidor.</p>
+
+  <div id="drop">
+    <input type="file" id="file" accept=".docx">
+    <div>Arrastra tu .docx aqui o haz click</div>
+    <div id="filename"></div>
+  </div>
+
+  <div class="row">
+    <label for="columns">Columnas</label>
+    <input type="number" id="columns" min="1" max="5" value="2">
+    <button id="go" disabled>Procesar</button>
+  </div>
+
+  <div id="status"></div>
+  <p class="previewnote" id="previewnote" style="display:none">
+    Preview aproximado (CSS), no es el render exacto de Word/LibreOffice.
+  </p>
+  <div id="preview"></div>
+  <a id="download" href="#"><button type="button">Descargar .docx</button></a>
+
+<script>
+const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const CHORD_TOKEN = /^[A-G](#|b)?(maj7|maj|min7|min|dim7|dim|aug|sus4|sus2|sus|add9|m7|m9|m|7|9|6)?(\/[A-G](#|b)?)?$/i;
+const EXTRA_TOKENS = new Set(['N.C.', 'N.C', 'x2', 'x3', 'x4']);
+const MIN_FONT_HALFPT = 12; // 6pt
+const MAX_FONT_HALFPT = 24; // 12pt
+const CHAR_WIDTH_FACTOR = 0.6;
+const COLUMN_GAP_TWIPS = 400;
+const MARGIN_TWIPS = 720;
+
+function isChordLine(text) {
+  const lastLine = text.split('\n').pop();
+  const tokens = lastLine.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return false;
+  return tokens.every(t => CHORD_TOKEN.test(t) || EXTRA_TOKENS.has(t));
+}
+
+function paragraphText(pEl) {
+  // Concatenate w:t text, treat w:br/w:cr as newline, ignore other elements.
+  let out = '';
+  for (const node of pEl.getElementsByTagName('*')) {
+    if (node.tagName === 'w:t') out += node.textContent;
+    else if (node.tagName === 'w:br' || node.tagName === 'w:cr') out += '\n';
+    else if (node.tagName === 'w:tab') out += '\t';
+  }
+  return out;
+}
+
+function insertKeepNext(pEl, doc) {
+  let pPr = pEl.getElementsByTagName('w:pPr')[0];
+  if (!pPr) {
+    pPr = doc.createElementNS(W_NS, 'w:pPr');
+    pEl.insertBefore(pPr, pEl.firstChild);
+  }
+  if (pPr.getElementsByTagName('w:keepNext').length) return;
+  const keepNext = doc.createElementNS(W_NS, 'w:keepNext');
+  const first = pPr.firstElementChild;
+  if (first && first.tagName === 'w:pStyle') {
+    pPr.insertBefore(keepNext, first.nextSibling);
+  } else {
+    pPr.insertBefore(keepNext, first);
+  }
+}
+
+async function processDocx(file, numColumns) {
+  const zip = await JSZip.loadAsync(file);
+  const docXmlEntry = zip.file('word/document.xml');
+  const rawXml = await docXmlEntry.async('string');
+  const xmlBodyOnly = rawXml.replace(/^<\?xml[^>]*\?>\s*/, '');
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xmlBodyOnly, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) {
+    throw new Error('No se pudo leer el documento (XML invalido)');
+  }
+
+  const paragraphs = Array.from(doc.getElementsByTagName('w:p'));
+
+  // chord-line detection + keepNext
+  let chordCount = 0;
+  const blocks = []; // for preview: [{text, isChord}]
+  for (const p of paragraphs) {
+    const text = paragraphText(p);
+    const chordLine = isChordLine(text);
+    if (chordLine) {
+      insertKeepNext(p, doc);
+      chordCount++;
+    }
+    blocks.push({ text, chordLine });
+  }
+
+  // sectPr (last section properties)
+  const sectPrs = doc.getElementsByTagName('w:sectPr');
+  const sectPr = sectPrs[sectPrs.length - 1];
+
+  const existingCols = sectPr.getElementsByTagName('w:cols')[0];
+  if (existingCols) sectPr.removeChild(existingCols);
+
+  if (numColumns > 1) {
+    const pgSz = sectPr.getElementsByTagName('w:pgSz')[0];
+    const pgMar = sectPr.getElementsByTagName('w:pgMar')[0];
+    const pageWidthTwips = parseInt(pgSz.getAttribute('w:w'), 10);
+    pgMar.setAttribute('w:left', String(MARGIN_TWIPS));
+    pgMar.setAttribute('w:right', String(MARGIN_TWIPS));
+
+    const usable = pageWidthTwips - 2 * MARGIN_TWIPS;
+    const colWidthTwips = (usable - COLUMN_GAP_TWIPS * (numColumns - 1)) / numColumns;
+    const colWidthPt = colWidthTwips / 20;
+
+    const lengths = [];
+    for (const b of blocks) {
+      for (const line of b.text.split('\n')) {
+        if (line.trim()) lengths.push(line.length);
+      }
+    }
+    lengths.sort((a, b) => a - b);
+    const targetLen = lengths.length ? lengths[Math.floor(lengths.length * 0.9)] : 40;
+
+    // body font size = most common w:sz among runs with non-blank text
+    const sizeCounts = new Map();
+    for (const r of doc.getElementsByTagName('w:r')) {
+      const t = r.getElementsByTagName('w:t')[0];
+      if (!t || !t.textContent.trim()) continue;
+      const szEl = r.getElementsByTagName('w:sz')[0];
+      if (!szEl) continue;
+      const val = szEl.getAttribute('w:val');
+      sizeCounts.set(val, (sizeCounts.get(val) || 0) + 1);
+    }
+    let bodySizeHalfPt = 20; // default 10pt
+    let bestCount = -1;
+    for (const [val, count] of sizeCounts) {
+      if (count > bestCount) { bestCount = count; bodySizeHalfPt = parseInt(val, 10); }
+    }
+    const bodySizePt = bodySizeHalfPt / 2;
+
+    const fitSizePt = targetLen ? colWidthPt / (CHAR_WIDTH_FACTOR * targetLen) : bodySizePt;
+    let newSizePt = Math.max(6, Math.min(12, fitSizePt, bodySizePt));
+    newSizePt = Math.round(newSizePt * 2) / 2;
+    const newSizeHalfPt = Math.round(newSizePt * 2);
+
+    if (newSizeHalfPt < bodySizeHalfPt) {
+      for (const r of doc.getElementsByTagName('w:r')) {
+        for (const szTag of ['w:sz', 'w:szCs']) {
+          const szEl = r.getElementsByTagName(szTag)[0];
+          if (szEl && parseInt(szEl.getAttribute('w:val'), 10) === bodySizeHalfPt) {
+            szEl.setAttribute('w:val', String(newSizeHalfPt));
+          }
+        }
+      }
+    }
+
+    const cols = doc.createElementNS(W_NS, 'w:cols');
+    cols.setAttribute('w:num', String(numColumns));
+    cols.setAttribute('w:space', String(COLUMN_GAP_TWIPS));
+    sectPr.appendChild(cols);
+  }
+
+  const serializer = new XMLSerializer();
+  const newXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + serializer.serializeToString(doc);
+  zip.file('word/document.xml', newXml);
+
+  const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+  return { blob, chordCount, numColumns, blocks };
+}
+
+function renderPreview(blocks, numColumns) {
+  const el = document.getElementById('preview');
+  el.style.columnCount = numColumns;
+  el.style.columnGap = '24px';
+  el.innerHTML = '';
+  // group each chord-line with the paragraph right after it so a column break can't split them
+  let i = 0;
+  while (i < blocks.length) {
+    const div = document.createElement('div');
+    div.className = 'block';
+    let text = blocks[i].text;
+    if (blocks[i].chordLine && i + 1 < blocks.length) {
+      text += '\n' + blocks[i + 1].text;
+      i += 2;
+    } else {
+      i += 1;
+    }
+    div.textContent = text;
+    el.appendChild(div);
+  }
+  document.getElementById('previewnote').style.display = 'block';
+}
+
+const dropEl = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+const filenameEl = document.getElementById('filename');
+const goBtn = document.getElementById('go');
+const statusEl = document.getElementById('status');
+const downloadEl = document.getElementById('download');
+let chosenFile = null;
+
+function setFile(f) {
+  if (!f || !f.name.toLowerCase().endsWith('.docx')) {
+    statusEl.innerHTML = '<span class="err">Solo archivos .docx</span>';
+    return;
+  }
+  chosenFile = f;
+  filenameEl.textContent = f.name;
+  goBtn.disabled = false;
+  statusEl.textContent = '';
+}
+
+dropEl.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', e => setFile(e.target.files[0]));
+['dragenter', 'dragover'].forEach(ev =>
+  dropEl.addEventListener(ev, e => { e.preventDefault(); dropEl.classList.add('drag'); }));
+['dragleave', 'drop'].forEach(ev =>
+  dropEl.addEventListener(ev, e => { e.preventDefault(); dropEl.classList.remove('drag'); }));
+dropEl.addEventListener('drop', e => setFile(e.dataTransfer.files[0]));
+
+goBtn.addEventListener('click', async () => {
+  if (!chosenFile) return;
+  goBtn.disabled = true;
+  downloadEl.style.display = 'none';
+  document.getElementById('preview').innerHTML = '';
+  statusEl.textContent = 'Procesando...';
+
+  try {
+    const columns = Math.max(1, Math.min(5, parseInt(document.getElementById('columns').value, 10) || 2));
+    const { blob, chordCount, blocks } = await processDocx(chosenFile, columns);
+    statusEl.textContent = `Listo: ${chordCount} lineas de acordes fijadas, ${columns} columna(s).`;
+    renderPreview(blocks, columns);
+
+    const url = URL.createObjectURL(blob);
+    downloadEl.href = url;
+    downloadEl.download = 'resultado_columnas.docx';
+    downloadEl.style.display = 'inline-block';
+  } catch (err) {
+    statusEl.innerHTML = `<span class="err">${err.message}</span>`;
+  } finally {
+    goBtn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
