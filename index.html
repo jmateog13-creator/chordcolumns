@@ -72,8 +72,19 @@
 
 <script>
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
-const CHORD_TOKEN = /^[A-G](#|b)?(maj7|maj|min7|min|dim7|dim|aug|sus4|sus2|sus|add9|m7|m9|m|7|9|6)?(\/[A-G](#|b)?)?$/i;
+const ROOT = '(?:[A-G]|DO|RE|MI|FA|SOL|LA|SI)';
+const CHORD_BASE = new RegExp(
+  '^' + ROOT + '(#|b)?(maj7|maj|min7|min|dim7|dim|aug|sus4|sus2|sus|add9|m7|m9|m|7|9|6)?' +
+  '(\\([#b0-9]+\\))?(\\/' + ROOT + '(#|b)?)?$',
+  'i'
+);
 const EXTRA_TOKENS = new Set(['N.C.', 'N.C', 'x2', 'x3', 'x4']);
+
+function isChordToken(token) {
+  if (EXTRA_TOKENS.has(token)) return true;
+  const parts = token.split('-').filter(Boolean);
+  return parts.length > 0 && parts.every(p => CHORD_BASE.test(p));
+}
 const MIN_FONT_HALFPT = 12; // 6pt
 const MAX_FONT_HALFPT = 24; // 12pt
 const CHAR_WIDTH_FACTOR = 0.6;
@@ -84,7 +95,7 @@ function isChordLine(text) {
   const lastLine = text.split('\n').pop();
   const tokens = lastLine.trim().split(/\s+/).filter(Boolean);
   if (!tokens.length) return false;
-  return tokens.every(t => CHORD_TOKEN.test(t) || EXTRA_TOKENS.has(t));
+  return tokens.every(isChordToken);
 }
 
 function paragraphText(pEl) {
@@ -279,8 +290,9 @@ goBtn.addEventListener('click', async () => {
     renderPreview(blocks, columns);
 
     const url = URL.createObjectURL(blob);
+    const stem = chosenFile.name.replace(/\.docx$/i, '');
     downloadEl.href = url;
-    downloadEl.download = 'resultado_columnas.docx';
+    downloadEl.download = `${stem} - ${columns} columnas.docx`;
     downloadEl.style.display = 'inline-block';
   } catch (err) {
     statusEl.innerHTML = `<span class="err">${err.message}</span>`;
